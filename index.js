@@ -7,8 +7,38 @@ const { Client, LocalAuth, MessageMedia } = require('whatsapp-web.js');
 const qrcodeTerminal = require('qrcode-terminal');
 const QRCode = require('qrcode');
 const express = require('express');
+const fs = require('fs');
+const path = require('path');
+const util = require('util');
 const { execSync } = require('child_process');
 const { version } = require('./package.json');
+
+// Sistema de logging persistente a bot.log (sin perder la salida en consola)
+const LOG_FILE = path.join(__dirname, 'bot.log');
+const MAX_LOG_BYTES = 2 * 1024 * 1024; // 2 MB
+
+try {
+    if (fs.existsSync(LOG_FILE) && fs.statSync(LOG_FILE).size > MAX_LOG_BYTES) {
+        fs.truncateSync(LOG_FILE, 0);
+    }
+    fs.appendFileSync(LOG_FILE, `\n--- Nueva ejecución: ${new Date().toLocaleString('es-AR')} ---\n`, 'utf8');
+} catch (e) {}
+
+function writeLog(level, args) {
+    try {
+        const timestamp = new Date().toLocaleString('es-AR');
+        const message = util.format(...args);
+        fs.appendFileSync(LOG_FILE, `[${timestamp}] [${level}] ${message}\n`, 'utf8');
+    } catch (e) {}
+}
+
+const origLog = console.log.bind(console);
+const origError = console.error.bind(console);
+const origWarn = console.warn.bind(console);
+
+console.log = (...args) => { origLog(...args); writeLog('INFO', args); };
+console.error = (...args) => { origError(...args); writeLog('ERROR', args); };
+console.warn = (...args) => { origWarn(...args); writeLog('WARN', args); };
 
 // Configuración inicial
 const PORT = process.env.PORT || 3000;
@@ -166,14 +196,26 @@ app.post('/api/enviar', async (req, res) => {
     }
 });
 
-// Levantar el servidor Express de forma inmediata (Always-On)
-app.listen(PORT, () => {
-    console.log(`🚀 Panel Web y API REST escuchando en http://localhost:${PORT}`);
-    console.log(`   Ingresá desde el navegador para ver el estado, escanear el QR o enviar mensajes.`);
-});
-
 // Manejador del cliente de WhatsApp
 let client = null;
+
+// Levantar el servidor Express de forma inmediata (Always-On)
+// Solo inicializamos Puppeteer/WhatsApp si el puerto quedó libre para evitar conflictos de sesión
+const server = app.listen(PORT, () => {
+    console.log(`🚀 Panel Web y API REST escuchando en http://localhost:${PORT}`);
+    console.log(`   Ingresá desde el navegador para ver el estado, escanear el QR o enviar mensajes.`);
+    initClient();
+});
+
+server.on('error', (err) => {
+    if (err.code === 'EADDRINUSE') {
+        console.error(`⚠️ Ya hay otra instancia del bot corriendo en el puerto ${PORT}.`);
+        console.error(`   Usá el Panel Web existente en http://localhost:${PORT} o cerrá el proceso anterior antes de abrir uno nuevo.`);
+        process.exit(1);
+    }
+    console.error('❌ Error al iniciar el servidor HTTP:', err.message || err);
+    process.exit(1);
+});
 
 function initClient() {
     botState.status = 'INITIALIZING';
@@ -272,9 +314,6 @@ function initClient() {
 
     client.initialize();
 }
-
-// Iniciar el cliente de WhatsApp por primera vez
-initClient();
 
 // Manejo global para evitar caídas del servidor web
 process.on('uncaughtException', (err) => {
