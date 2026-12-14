@@ -3,6 +3,7 @@ node_modules/
 
 # Archivos de entorno y configuraciones locales
 .env
+.bot-port
 
 # Datos de sesión de WhatsApp Web y caché de Puppeteer
 .wwebjs_auth/

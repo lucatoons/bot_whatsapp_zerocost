@@ -41,7 +41,11 @@ console.error = (...args) => { origError(...args); writeLog('ERROR', args); };
 console.warn = (...args) => { origWarn(...args); writeLog('WARN', args); };
 
 // Configuración inicial
-const PORT = process.env.PORT || 3000;
+const BASE_PORT = Number(process.env.PORT) || 3000;
+const MAX_PORT_ATTEMPTS = 20;
+const PORT_FILE = path.join(__dirname, '.bot-port');
+let activePort = BASE_PORT;
+
 // Soporte para múltiples destinatarios separados por coma
 const DESTINATARIOS = process.env.WHATSAPP_GRUPO_ID 
     ? process.env.WHATSAPP_GRUPO_ID.split(',').map(id => id.trim()).filter(id => id.length > 0)
@@ -78,12 +82,13 @@ app.use(express.static('public'));
 // Endpoint para consultar el estado del bot y el código QR en tiempo real
 app.get('/api/estado', (req, res) => {
     res.json({
+        service: 'bot-whatsapp-zero-cost',
         status: botState.status,
         qrDataUrl: botState.qrDataUrl,
         user: botState.user,
         destinatariosConfigurados: DESTINATARIOS.length,
         version: version,
-        port: PORT
+        port: String(activePort)
     });
 });
 
@@ -199,23 +204,77 @@ app.post('/api/enviar', async (req, res) => {
 // Manejador del cliente de WhatsApp
 let client = null;
 
-// Levantar el servidor Express de forma inmediata (Always-On)
-// Solo inicializamos Puppeteer/WhatsApp si el puerto quedó libre para evitar conflictos de sesión
-const server = app.listen(PORT, () => {
-    console.log(`🚀 Panel Web y API REST escuchando en http://localhost:${PORT}`);
-    console.log(`   Ingresá desde el navegador para ver el estado, escanear el QR o enviar mensajes.`);
-    initClient();
-});
-
-server.on('error', (err) => {
-    if (err.code === 'EADDRINUSE') {
-        console.error(`⚠️ Ya hay otra instancia del bot corriendo en el puerto ${PORT}.`);
-        console.error(`   Usá el Panel Web existente en http://localhost:${PORT} o cerrá el proceso anterior antes de abrir uno nuevo.`);
-        process.exit(1);
+/**
+ * Verifica si el servicio que ocupa `port` es otra instancia de este mismo bot.
+ * Evita lanzar una segunda instancia de Chromium sobre la misma carpeta de sesión.
+ */
+async function isBotAlreadyRunning(port) {
+    try {
+        const res = await fetch(`http://localhost:${port}/api/estado`, {
+            signal: AbortSignal.timeout(800)
+        });
+        if (!res.ok) return false;
+        const data = await res.json();
+        return Boolean(
+            data && (data.service === 'bot-whatsapp-zero-cost' || (data.status && data.version))
+        );
+    } catch {
+        return false;
     }
-    console.error('❌ Error al iniciar el servidor HTTP:', err.message || err);
-    process.exit(1);
-});
+}
+
+function writePortFile(port) {
+    try {
+        fs.writeFileSync(PORT_FILE, String(port), 'utf8');
+    } catch {}
+}
+
+function removePortFile() {
+    try {
+        if (fs.existsSync(PORT_FILE)) fs.unlinkSync(PORT_FILE);
+    } catch {}
+}
+
+/**
+ * Inicia el servidor HTTP en `port`. Si está ocupado por otro proceso, busca
+ * automáticamente el siguiente puerto disponible; si está ocupado por otro bot,
+ * evita duplicar la sesión de WhatsApp Web.
+ */
+function startServer(port, attemptsLeft = MAX_PORT_ATTEMPTS) {
+    const server = app.listen(port, () => {
+        activePort = port;
+        writePortFile(port);
+        if (port !== BASE_PORT) {
+            console.log(`ℹ️ Puerto ${BASE_PORT} ocupado por otro servicio; usando puerto alternativo ${port}.`);
+        }
+        console.log(`🚀 Panel Web y API REST escuchando en http://localhost:${port}`);
+        console.log(`   Ingresá desde el navegador para ver el estado, escanear el QR o enviar mensajes.`);
+        initClient();
+    });
+
+    server.on('error', async (err) => {
+        if (err.code !== 'EADDRINUSE') {
+            console.error('❌ Error al iniciar el servidor HTTP:', err.message || err);
+            process.exit(1);
+        }
+
+        if (await isBotAlreadyRunning(port)) {
+            console.log(`⚠️ Ya hay una instancia activa del bot corriendo en http://localhost:${port}.`);
+            console.log(`   Abrí esa dirección en tu navegador o cerrá la instancia anterior antes de iniciar otra.`);
+            process.exit(0);
+        }
+
+        if (attemptsLeft <= 1) {
+            console.error(`❌ No se encontró ningún puerto libre entre ${BASE_PORT} y ${port}.`);
+            process.exit(1);
+        }
+
+        console.warn(`⚠️ El puerto ${port} está ocupado por otro programa. Probando puerto ${port + 1}...`);
+        startServer(port + 1, attemptsLeft - 1);
+    });
+}
+
+startServer(BASE_PORT);
 
 function initClient() {
     botState.status = 'INITIALIZING';
@@ -295,7 +354,7 @@ function initClient() {
 
         // Comando estado
         if (msg.body === '!estado') {
-            msg.reply(`✅ *Estado del Sistema*\nVersión: v${version}\nMotor: Node.js\nAPI: Corriendo en puerto ${PORT}`);
+            msg.reply(`✅ *Estado del Sistema*\nVersión: v${version}\nMotor: Node.js\nAPI: Corriendo en puerto ${activePort}`);
         }
     });
 
@@ -332,18 +391,20 @@ process.on('unhandledRejection', (reason) => {
 });
 
 // Manejo de cierre limpio (Evita que queden procesos zombis de Chrome al apretar Ctrl+C)
-process.on('SIGINT', async () => {
-    console.log('\n⚠️ Apagando el bot de forma segura (cerrando Chrome)...');
+async function shutdown(exitCode = 0, logClosed = false) {
+    removePortFile();
     try {
         if (client) await client.destroy();
-        console.log('✅ Navegador cerrado correctamente.');
+        if (logClosed) console.log('✅ Navegador cerrado correctamente.');
     } catch (e) {}
-    process.exit(0);
+    process.exit(exitCode);
+}
+
+process.on('SIGINT', async () => {
+    console.log('\n⚠️ Apagando el bot de forma segura (cerrando Chrome)...');
+    await shutdown(0, true);
 });
 
 process.on('SIGTERM', async () => {
-    try {
-        if (client) await client.destroy();
-    } catch (e) {}
-    process.exit(0);
+    await shutdown(0);
 });

@@ -26,6 +26,8 @@ Si ya tenés experiencia con Node.js, APIs REST y despliegues, esta guía te mue
 El bot levanta automáticamente un servidor Express en el puerto definido en `.env` (`PORT=3000` por defecto).
 El servidor arranca de forma inmediata ("Always-On") sirviendo tanto la API REST como la interfaz web reactiva en la raíz (`/`) para vinculación y pruebas manuales.
 
+> **Resiliencia de puerto y singleton:** Si el puerto base está ocupado por otro proceso, el servidor realiza un *fallback* incremental (`PORT + 1`, hasta 20 intentos) y registra el puerto activo en `.bot-port` para facilitar el *service discovery*. Si el puerto está ocupado por otra instancia del propio bot (detectada vía `/api/estado`), aborta limpiamente para proteger el bloqueo de sesión de Chromium (`.wwebjs_auth`).
+
 ### Endpoints Disponibles
 
 #### 1. Consultar estado del bot y código QR
@@ -33,12 +35,13 @@ El servidor arranca de forma inmediata ("Always-On") sirviendo tanto la API REST
 Devuelve el estado de la sesión, información del usuario autenticado y el código QR en Base64 (si se requiere vinculación):
 ```json
 {
+  "service": "bot-whatsapp-zero-cost",
   "status": "READY", // "INITIALIZING" | "QR_READY" | "AUTHENTICATING" | "READY" | "DISCONNECTED"
   "qrDataUrl": "data:image/png;base64,...",
   "user": "54911...",
   "destinatariosConfigurados": 1,
   "version": "1.0.0",
-  "port": 3000
+  "port": "3000"
 }
 ```
 
